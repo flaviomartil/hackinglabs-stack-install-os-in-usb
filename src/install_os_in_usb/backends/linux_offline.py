@@ -26,7 +26,6 @@ import platform
 import re
 import shutil
 import subprocess
-import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -512,7 +511,8 @@ class LinuxOfflineBackend:
             progress(None, line)
         self._check_cancelled()
 
-        self._workdir = tempfile.mkdtemp(prefix="install-os-in-usb-")
+        iso_dir = Path(request.iso_path).parent
+        self._workdir = str(iso_dir / ".install-os-in-usb")
         root = os.path.join(self._workdir, "root")
         os.makedirs(root)
         esp_device, root_device = partition_devices(request.disk_device)

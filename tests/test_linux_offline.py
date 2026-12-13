@@ -457,13 +457,11 @@ class FakeProcess:
 @pytest.fixture
 def orchestration(monkeypatch, tmp_path, fake_iso):
     """A backend with the ISO, UUIDs, mounts and commands all faked."""
-    work = tmp_path / "work"
+    work = tmp_path / ".install-os-in-usb"
     commands: list[tuple[tuple[str, ...], str | None]] = []
     unmounted: list[str] = []
     restored: list[str] = []
     expanded: list[str] = []
-
-    monkeypatch.setattr(linux_offline.tempfile, "mkdtemp", lambda prefix=None: str(work))
     monkeypatch.setattr(linux_offline, "iso_entries", lambda iso: ["casper/filesystem.squashfs"])
     monkeypatch.setattr(
         linux_offline, "extract_iso_file", lambda iso, entry, dest, on_chunk=None: None
