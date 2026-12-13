@@ -21,11 +21,13 @@ the current child process and lets the ``finally`` block unmount everything.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,7 +54,9 @@ SQUASHFS_CANDIDATES: tuple[str, ...] = (
 )
 
 REQUIRED_TOOLS: tuple[str, ...] = (
+    "wipefs",
     "parted",
+    "udevadm",
     "mkfs.vfat",
     "mkfs.ext4",
     "unsquashfs",
@@ -61,6 +65,24 @@ REQUIRED_TOOLS: tuple[str, ...] = (
     "umount",
     "chroot",
 )
+
+# Live-system packages and default live accounts removed so the installed USB
+# boots as a normal system rather than the live environment.
+LIVE_PACKAGES: tuple[str, ...] = (
+    "casper",
+    "lupin-casper",
+    "live-boot",
+    "live-boot-initramfs-tools",
+    "live-config",
+    "live-config-systemd",
+    "live-tools",
+    "ubiquity",
+    "calamares",
+)
+LIVE_USERS: tuple[str, ...] = ("ubuntu", "live", "user", "debian")
+
+# ISO9660 directory record flag bit 7: file has additional extents (> 4 GiB).
+_ISO_FLAG_MULTI_EXTENT = 0x80
 
 _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
@@ -113,6 +135,10 @@ def _walk_iso_directory(
         if flags & 0x02:
             _walk_iso_directory(handle, child_extent, child_size, path, files)
         else:
+            if (flags & _ISO_FLAG_MULTI_EXTENT) or path in files:
+                raise BackendError(
+                    f"File multi-extent non supportato nella ISO (> 4 GiB): {path}"
+                )
             files[path] = (child_extent, child_size)
 
 
@@ -200,6 +226,7 @@ def partition_commands(device: str, esp_size_mib: int = ESP_SIZE_MIB) -> list[li
     esp_start = 1
     esp_end = esp_start + esp_size_mib
     return [
+        ["wipefs", "-a", device],
         ["parted", "--script", device, "mklabel", "gpt"],
         [
             "parted", "--script", device,
@@ -210,6 +237,7 @@ def partition_commands(device: str, esp_size_mib: int = ESP_SIZE_MIB) -> list[li
             "parted", "--script", device,
             "mkpart", "root", "ext4", f"{esp_end}MiB", "100%",
         ],
+        ["udevadm", "settle"],
     ]
 
 
@@ -317,9 +345,49 @@ def bootloader_commands(root: str) -> list[ChrootCommand]:
     ]
 
 
+def live_cleanup_commands(root: str, target_username: str = "") -> list[ChrootCommand]:
+    """Strip live-ISO packages, default live users and live initramfs hooks."""
+    pkg_list = " ".join(LIVE_PACKAGES)
+    purge_script = (
+        f"pkgs=$(dpkg-query -W -f='${{Status}}\t${{Package}}\n' {pkg_list} 2>/dev/null "
+        "| awk '/install ok installed/ {print $NF}'); "
+        'if [ -n "$pkgs" ]; then '
+        'DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove $pkgs; '
+        "fi"
+    )
+    users_to_remove = [u for u in LIVE_USERS if u != target_username]
+    commands = [
+        chroot_command(root, ["sh", "-c", purge_script]),
+    ]
+    if users_to_remove:
+        user_list = " ".join(users_to_remove)
+        remove_users_script = (
+            f"for u in {user_list}; do "
+            'if id -u "$u" >/dev/null 2>&1; then userdel -r "$u" || true; fi; '
+            "done"
+        )
+        commands.append(chroot_command(root, ["sh", "-c", remove_users_script]))
+    commands.append(
+        chroot_command(
+            root,
+            [
+                "sh",
+                "-c",
+                "if command -v update-initramfs >/dev/null 2>&1; then "
+                "update-initramfs -u -k all; fi",
+            ],
+        )
+    )
+    return commands
+
+
 def chroot_commands(root: str, settings: UserSettings) -> list[ChrootCommand]:
-    """Every command run inside the chroot, user first, bootloader last."""
-    return [*user_commands(root, settings), *bootloader_commands(root)]
+    """Every command run inside the chroot: user, live cleanup, bootloader."""
+    return [
+        *user_commands(root, settings),
+        *live_cleanup_commands(root, settings.username),
+        *bootloader_commands(root),
+    ]
 
 
 def chroot_mounts(root: str) -> list[tuple[str, str, str | None, str | None]]:
@@ -417,7 +485,7 @@ def require_tools() -> None:
             "Strumenti mancanti: "
             + ", ".join(missing)
             + ". Su Debian/Ubuntu: sudo apt install parted dosfstools e2fsprogs "
-            "squashfs-tools util-linux"
+            "squashfs-tools util-linux udev"
         )
 
 
@@ -436,6 +504,40 @@ def blkid_uuid(device: str) -> str:
     if result.returncode != 0 or not uuid:
         raise BackendError(f"Impossibile leggere l'UUID di {device}: {result.stderr.strip()}")
     return uuid
+
+
+def create_workdir(iso_path: str | Path, required_bytes: int) -> str:
+    """Create a unique temporary work directory with enough free space.
+
+    Prefers the folder holding ``iso_path`` (so the multi-gigabyte squashfs
+    does not land on a small tmpfs) and falls back to the system temp dir if
+    the ISO lives on read-only media.  Checks free space before the drive is
+    partitioned.
+    """
+    iso_dir = Path(iso_path).resolve().parent
+    fallback = Path(tempfile.gettempdir()).resolve()
+    candidates = [iso_dir] if iso_dir == fallback else [iso_dir, fallback]
+    errors: list[str] = []
+    for parent in candidates:
+        try:
+            free = shutil.disk_usage(parent).free
+        except OSError as exc:
+            errors.append(f"{parent}: {exc}")
+            continue
+        if required_bytes > 0 and free < required_bytes:
+            need_mib = (required_bytes + 1024 * 1024 - 1) // (1024 * 1024)
+            free_mib = free // (1024 * 1024)
+            errors.append(
+                f"spazio insufficiente in {parent} ({free_mib} MiB liberi, servono {need_mib} MiB)"
+            )
+            continue
+        try:
+            return tempfile.mkdtemp(prefix="install-os-in-usb-", dir=str(parent))
+        except OSError as exc:
+            errors.append(f"{parent} non scrivibile: {exc}")
+    raise BackendError(
+        "Impossibile creare la cartella temporanea di lavoro: " + "; ".join(errors)
+    )
 
 
 class _Cancelled(Exception):
@@ -493,28 +595,30 @@ class LinuxOfflineBackend:
             raise BackendError("La modalità offline Debian/Ubuntu richiede un sistema Linux.")
         require_tools()
 
-        squashfs = find_squashfs(iso_entries(request.iso_path))
+        index = iso_index(request.iso_path)
+        squashfs = find_squashfs(index)
         if squashfs is None:
             raise BackendError(
                 "Questa ISO non contiene un sistema live Debian/Ubuntu "
                 "(casper/filesystem.squashfs o live/filesystem.squashfs). "
                 "Usa la modalità macchina virtuale per altri sistemi."
             )
+        _, squashfs_size = index[squashfs]
         if not privileges.is_elevated():
             progress(
                 None,
                 "Attenzione: servono i privilegi di amministratore per scrivere il disco.",
             )
 
+        # Allocate the workdir and check free space before touching the drive.
+        self._workdir = create_workdir(request.iso_path, squashfs_size)
+        root = os.path.join(self._workdir, "root")
+        os.makedirs(root)
+
         progress(5, f"Preparazione del disco {request.disk_device}…")
         for line in unmount.release_disk(request.disk_device):
             progress(None, line)
         self._check_cancelled()
-
-        iso_dir = Path(request.iso_path).parent
-        self._workdir = str(iso_dir / ".install-os-in-usb")
-        root = os.path.join(self._workdir, "root")
-        os.makedirs(root)
         esp_device, root_device = partition_devices(request.disk_device)
 
         progress(8, "Creazione delle partizioni (GPT: ESP + root)…")
@@ -637,15 +741,17 @@ class LinuxOfflineBackend:
         self._mounts.append(target)
 
     def _unmount(self, target: str) -> bool:
-        """Unmount ``target``, falling back to a lazy unmount when busy."""
-        for command in (["umount", target], ["umount", "-l", target]):
-            try:
-                result = subprocess.run(command, capture_output=True, text=True, check=False)
-            except OSError:
-                continue
-            if result.returncode == 0:
-                return True
-        return False
+        """Unmount ``target`` cleanly; never report a lazy unmount as success."""
+        try:
+            result = subprocess.run(["umount", target], capture_output=True, text=True, check=False)
+        except OSError:
+            return False
+        return result.returncode == 0 and not os.path.ismount(target)
+
+    def _sync(self) -> None:
+        """Flush buffered writes to the USB drive before unmounting or restoring it."""
+        with contextlib.suppress(OSError):
+            subprocess.run(["sync"], capture_output=True, text=True, check=False)
 
     def _write_file(self, path: str, content: str) -> None:
         try:
@@ -689,6 +795,17 @@ class LinuxOfflineBackend:
         for command in user_commands(root, settings):
             self._run_command(command.argv, command.stdin)
 
+        progress(78, "Rimozione del livello live e rigenerazione initramfs…")
+        for command in live_cleanup_commands(root, settings.username):
+            self._run_command(command.argv, command.stdin)
+        self._write_file(os.path.join(root, "etc/machine-id"), "")
+        dbus_machine_id = os.path.join(root, "var/lib/dbus/machine-id")
+        if os.path.islink(dbus_machine_id) or os.path.exists(dbus_machine_id):
+            try:
+                os.unlink(dbus_machine_id)
+            except OSError as exc:
+                raise BackendError(f"Impossibile rimuovere {dbus_machine_id}: {exc}") from exc
+
         progress(85, "Installazione del bootloader UEFI (--removable)…")
         for command in bootloader_commands(root):
             self._run_command(command.argv, command.stdin)
@@ -698,15 +815,40 @@ class LinuxOfflineBackend:
         if self._cancelled:
             raise _Cancelled
 
+    def _has_active_mounts(self, targets: Sequence[str]) -> bool:
+        """Return True if any tracked mount or known workdir mount is still active."""
+        candidates = list(targets)
+        if self._workdir:
+            candidates.append(self._workdir)
+            root = os.path.join(self._workdir, "root")
+            candidates.append(root)
+            candidates.append(os.path.join(root, ESP_MOUNT.lstrip("/")))
+            for _, target, _, _ in chroot_mounts(root):
+                candidates.append(target)
+        return any(os.path.ismount(path) for path in dict.fromkeys(candidates))
+
     def _cleanup(self, progress: ProgressCallback, disk_device: str) -> None:
-        """Unmount everything, give the disk back and remove the work dir."""
+        """Sync, unmount everything safely, give the disk back and remove the work dir."""
+        self._sync()
+        unmount_failed = False
+        checked_mounts: list[str] = []
         while self._mounts:
             target = self._mounts.pop()
+            checked_mounts.append(target)
             if not self._unmount(target):
+                unmount_failed = True
                 progress(None, f"Attenzione: impossibile smontare {target}.")
+        self._sync()
         for line in unmount.restore_disk(disk_device):
             progress(None, line)
         if self._workdir and os.path.isdir(self._workdir):
-            shutil.rmtree(self._workdir, ignore_errors=True)
+            if unmount_failed or self._has_active_mounts(checked_mounts):
+                progress(
+                    None,
+                    f"Attenzione: cartella di lavoro {self._workdir} non rimossa "
+                    "perché almeno un punto di mount è ancora attivo.",
+                )
+            else:
+                shutil.rmtree(self._workdir, ignore_errors=True)
         self._workdir = None
         self._process = None

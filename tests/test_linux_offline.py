@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -218,16 +219,18 @@ def test_partition_devices(device, expected):
 def test_partition_commands_create_a_gpt_with_an_esp_and_a_root():
     commands = partition_commands("/dev/sdz")
     flattened = [" ".join(command) for command in commands]
-    assert "mklabel gpt" in flattened[0]
-    assert "mkpart ESP fat32 1MiB 513MiB" in flattened[1]
-    assert "set 1 esp on" in flattened[2]
-    assert "mkpart root ext4 513MiB 100%" in flattened[3]
+    assert commands[0] == ["wipefs", "-a", "/dev/sdz"]
+    assert "mklabel gpt" in flattened[1]
+    assert "mkpart ESP fat32 1MiB 513MiB" in flattened[2]
+    assert "set 1 esp on" in flattened[3]
+    assert "mkpart root ext4 513MiB 100%" in flattened[4]
+    assert commands[-1] == ["udevadm", "settle"]
 
 
 def test_partition_commands_honour_a_custom_esp_size():
     commands = partition_commands("/dev/sdz", esp_size_mib=256)
-    assert "1MiB 257MiB" in " ".join(commands[1])
-    assert "257MiB 100%" in " ".join(commands[3])
+    assert "1MiB 257MiB" in " ".join(commands[2])
+    assert "257MiB 100%" in " ".join(commands[4])
 
 
 def test_mkfs_commands_format_fat32_and_ext4():
@@ -457,12 +460,21 @@ class FakeProcess:
 @pytest.fixture
 def orchestration(monkeypatch, tmp_path, fake_iso):
     """A backend with the ISO, UUIDs, mounts and commands all faked."""
-    work = tmp_path / ".install-os-in-usb"
+    work = tmp_path / "install-os-in-usb-test"
     commands: list[tuple[tuple[str, ...], str | None]] = []
     unmounted: list[str] = []
     restored: list[str] = []
     expanded: list[str] = []
-    monkeypatch.setattr(linux_offline, "iso_entries", lambda iso: ["casper/filesystem.squashfs"])
+    synced: list[bool] = []
+    monkeypatch.setattr(
+        linux_offline, "iso_index", lambda iso: {"casper/filesystem.squashfs": (20, 4096)}
+    )
+
+    def fake_create_workdir(iso_path, required_bytes):
+        work.mkdir(parents=True, exist_ok=True)
+        return str(work)
+
+    monkeypatch.setattr(linux_offline, "create_workdir", fake_create_workdir)
     monkeypatch.setattr(
         linux_offline, "extract_iso_file", lambda iso, entry, dest, on_chunk=None: None
     )
@@ -512,7 +524,9 @@ def orchestration(monkeypatch, tmp_path, fake_iso):
     monkeypatch.setattr(backend, "_expand_squashfs", expand)
     monkeypatch.setattr(backend, "_mount", mount)
     monkeypatch.setattr(backend, "_unmount", unmount)
+    monkeypatch.setattr(backend, "_sync", lambda: synced.append(True))
     return {
+        "synced": synced,
         "backend": backend,
         "request": make_request(fake_iso),
         "work": work,
@@ -721,19 +735,28 @@ def test_cancel_kills_a_process_that_ignores_terminate():
     assert process.killed
 
 
-def test_unmount_falls_back_to_a_lazy_umount(monkeypatch):
+def test_unmount_does_not_report_lazy_unmount_as_success(monkeypatch):
     backend = LinuxOfflineBackend()
     attempted: list[list[str]] = []
 
     def run(command, **kwargs):
         attempted.append(command)
-        code = 1 if "-l" not in command else 0
-        return subprocess.CompletedProcess(command, code, stdout="", stderr="")
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="target is busy")
 
     monkeypatch.setattr(linux_offline.subprocess, "run", run)
-    assert backend._unmount("/mnt/target") is True
-    assert attempted[0] == ["umount", "/mnt/target"]
-    assert attempted[1] == ["umount", "-l", "/mnt/target"]
+    assert backend._unmount("/mnt/target") is False
+    assert attempted == [["umount", "/mnt/target"]]
+
+
+def test_unmount_returns_false_if_path_remains_a_mountpoint(monkeypatch):
+    backend = LinuxOfflineBackend()
+    monkeypatch.setattr(
+        linux_offline.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "", ""),
+    )
+    monkeypatch.setattr(linux_offline.os.path, "ismount", lambda path: True)
+    assert backend._unmount("/mnt/target") is False
 
 
 def test_unmount_reports_failure_when_every_attempt_fails(monkeypatch):
@@ -772,3 +795,150 @@ def test_write_file_and_symlink_are_real_operations(tmp_path):
     assert os.readlink(link) == "/usr/share/zoneinfo/Europe/Rome"
     backend._symlink("/usr/share/zoneinfo/UTC", str(link))
     assert os.readlink(link) == "/usr/share/zoneinfo/UTC"
+
+
+def test_iso_index_rejects_multi_extent_records(tmp_path):
+    iso = tmp_path / "multi.iso"
+    buf = bytearray(20 * linux_offline.SECTOR_SIZE)
+    pvd = 16 * linux_offline.SECTOR_SIZE
+    buf[pvd] = 1
+    buf[pvd + 1 : pvd + 6] = b"CD001"
+    root_off = pvd + 156
+    buf[root_off] = 34
+    buf[root_off + 2 : root_off + 6] = (18).to_bytes(4, "little")
+    buf[root_off + 10 : root_off + 14] = linux_offline.SECTOR_SIZE.to_bytes(4, "little")
+    buf[root_off + 25] = 0x02
+    buf[root_off + 32] = 1
+    buf[root_off + 33] = 0x00
+
+    dir_off = 18 * linux_offline.SECTOR_SIZE
+    name = b"BIG.SQUASHFS;1"
+    rec_len = 33 + len(name) + (len(name) % 2)
+    buf[dir_off] = rec_len
+    buf[dir_off + 2 : dir_off + 6] = (19).to_bytes(4, "little")
+    buf[dir_off + 10 : dir_off + 14] = (1024).to_bytes(4, "little")
+    buf[dir_off + 25] = 0x80
+    buf[dir_off + 32] = len(name)
+    buf[dir_off + 33 : dir_off + 33 + len(name)] = name
+    iso.write_bytes(buf)
+
+    with pytest.raises(BackendError, match="multi-extent"):
+        linux_offline.iso_index(iso)
+
+
+def test_create_workdir_uses_unique_names_next_to_iso(tmp_path):
+    iso = tmp_path / "debian.iso"
+    iso.write_bytes(b"")
+    first = Path(linux_offline.create_workdir(iso, required_bytes=1024))
+    second = Path(linux_offline.create_workdir(iso, required_bytes=1024))
+    try:
+        assert first.parent == tmp_path.resolve()
+        assert second.parent == tmp_path.resolve()
+        assert first != second
+        assert first.name.startswith("install-os-in-usb-")
+    finally:
+        first.rmdir()
+        second.rmdir()
+
+
+def test_create_workdir_falls_back_when_iso_dir_is_read_only(tmp_path, monkeypatch):
+    ro_dir = tmp_path / "readonly"
+    ro_dir.mkdir()
+    iso = ro_dir / "debian.iso"
+    iso.write_bytes(b"")
+    fallback_dir = tmp_path / "fallback"
+    fallback_dir.mkdir()
+    real_mkdtemp = linux_offline.tempfile.mkdtemp
+
+    def fake_mkdtemp(prefix="", dir=None):
+        if Path(dir).resolve() == ro_dir.resolve():
+            raise PermissionError("read-only filesystem")
+        return real_mkdtemp(prefix=prefix, dir=dir)
+
+    monkeypatch.setattr(linux_offline.tempfile, "gettempdir", lambda: str(fallback_dir))
+    monkeypatch.setattr(linux_offline.tempfile, "mkdtemp", fake_mkdtemp)
+    created = Path(linux_offline.create_workdir(iso, required_bytes=1024))
+    try:
+        assert created.parent == fallback_dir.resolve()
+    finally:
+        created.rmdir()
+
+
+def test_create_workdir_fails_before_partitioning_when_space_is_insufficient(
+    orchestration, monkeypatch
+):
+    called_release: list[str] = []
+    monkeypatch.setattr(
+        linux_offline.unmount, "release_disk", lambda dev: called_release.append(dev) or []
+    )
+    monkeypatch.setattr(
+        linux_offline,
+        "create_workdir",
+        lambda iso_path, required_bytes: (_ for _ in ()).throw(
+            BackendError("spazio insufficiente")
+        ),
+    )
+    with pytest.raises(BackendError, match="spazio insufficiente"):
+        orchestration["backend"].run(orchestration["request"], lambda percent, text: None)
+    assert called_release == []
+    assert orchestration["commands"] == []
+
+
+def test_live_cleanup_commands_purge_live_packages_remove_live_users_and_rebuild_initramfs():
+    commands = linux_offline.live_cleanup_commands("/mnt/root", target_username="mario")
+    joined = [" ".join(cmd.argv) for cmd in commands]
+    assert any(
+        "casper" in line and "live-boot" in line and "apt-get purge" in line
+        for line in joined
+    )
+    assert any("userdel -r" in line and "ubuntu" in line and "mario" not in line for line in joined)
+    assert any("update-initramfs -u -k all" in line for line in joined)
+
+
+def test_live_cleanup_keeps_target_user_even_if_named_ubuntu():
+    commands = linux_offline.live_cleanup_commands("/mnt/root", target_username="ubuntu")
+    user_cmd = next(c for c in commands if "userdel" in " ".join(c.argv))
+    assert "ubuntu" not in user_cmd.argv[-1]
+
+
+def test_run_resets_machine_id_and_syncs_before_restore(orchestration):
+    run_collecting(orchestration)
+    assert orchestration["written"][f"{orchestration['work']}/root/etc/machine-id"] == ""
+    assert len(orchestration["synced"]) >= 2
+
+
+def test_cleanup_skips_rmtree_when_unmount_fails(tmp_path, monkeypatch):
+    backend = LinuxOfflineBackend()
+    workdir = tmp_path / "install-os-in-usb-stuck"
+    root = workdir / "root"
+    marker = root / "keep.txt"
+    root.mkdir(parents=True)
+    marker.write_text("do not delete into mount")
+    backend._workdir = str(workdir)
+    backend._mounts = [str(root)]
+    monkeypatch.setattr(backend, "_sync", lambda: None)
+    monkeypatch.setattr(backend, "_unmount", lambda target: False)
+    monkeypatch.setattr(linux_offline.unmount, "restore_disk", lambda dev: [])
+    messages: list[str] = []
+    backend._cleanup(lambda pct, msg: messages.append(msg), "/dev/sdz")
+    assert marker.exists()
+    assert any("non rimossa" in msg for msg in messages)
+
+
+def test_cleanup_skips_rmtree_when_ismount_reports_active_mount(tmp_path, monkeypatch):
+    backend = LinuxOfflineBackend()
+    workdir = tmp_path / "install-os-in-usb-ismount"
+    root = workdir / "root"
+    marker = root / "keep.txt"
+    root.mkdir(parents=True)
+    marker.write_text("still mounted")
+    backend._workdir = str(workdir)
+    backend._mounts = [str(root)]
+    monkeypatch.setattr(backend, "_sync", lambda: None)
+    monkeypatch.setattr(backend, "_unmount", lambda target: True)
+    monkeypatch.setattr(linux_offline.os.path, "ismount", lambda p: p == str(root))
+    monkeypatch.setattr(linux_offline.unmount, "restore_disk", lambda dev: [])
+    messages: list[str] = []
+    backend._cleanup(lambda pct, msg: messages.append(msg), "/dev/sdz")
+    assert marker.exists()
+    assert any("non rimossa" in msg for msg in messages)
