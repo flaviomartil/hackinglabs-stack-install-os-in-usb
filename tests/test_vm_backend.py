@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -303,8 +304,6 @@ def test_cancelled_run_does_not_raise(patched_vm, fake_iso):
 
 
 def test_run_cleans_up_its_temporary_directory(patched_vm, monkeypatch, fake_iso):
-    import os
-
     created: list[str] = []
     real_mkdtemp = vm.tempfile.mkdtemp
 
@@ -375,13 +374,15 @@ def test_build_command_has_no_tpm_when_swtpm_is_missing(fake_iso, monkeypatch):
     assert "tpm-tis" not in " ".join(cmd)
 
 
-def test_build_command_does_not_add_tpm_when_the_emulator_failed(
+def test_build_command_has_no_tpm_without_a_socket_even_if_swtpm_is_installed(
     fake_iso, monkeypatch
 ):
+    # Regression: merely having the swtpm binary installed must not add TPM
+    # arguments pointing at a socket nobody created; only an explicit
+    # per-run socket from a started emulator does.
     monkeypatch.setattr(vm, "find_swtpm", lambda: "/usr/bin/swtpm")
-    cmd = " ".join(
-        vm.build_command(make_request(fake_iso), use_tpm=False)
-    )
+    cmd = " ".join(vm.build_command(make_request(fake_iso)))
+    assert "-chardev" not in cmd
     assert "-tpmdev" not in cmd
     assert "tpm-tis" not in cmd
 
@@ -409,10 +410,11 @@ def test_run_starts_and_stops_swtpm(patched_vm, monkeypatch, fake_iso, tmp_path)
 
     swtpm_command = next(c for c in commands if c[1:2] == ["socket"])
     assert "--tpm2" in swtpm_command
+    assert "--terminate" in swtpm_command
     state = swtpm_command[swtpm_command.index("--tpmstate") + 1]
     assert state.startswith("dir=")
     assert sockets
-    assert all(not open_persists(path) for path in sockets)
+    assert all(not os.path.exists(path) for path in sockets)
     assert processes[0].terminated
     assert "-device" in commands[-1]
     assert "tpm-tis,tpmdev=tpm0" in commands[-1]
@@ -442,12 +444,6 @@ def test_cancel_stops_the_swtpm_process(patched_vm):
     patched_vm.cancel()
     assert process.terminated
     assert patched_vm.cancelled
-
-
-def open_persists(path: str) -> bool:
-    import os
-
-    return os.path.exists(path)
 
 
 def test_run_puts_a_windows_disk_back_online(patched_vm, monkeypatch, fake_iso):
