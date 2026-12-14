@@ -631,8 +631,6 @@ class LinuxOfflineBackend:
 
         progress(15, "Montaggio delle partizioni…")
         self._mount(root_device, root, "ext4")
-        os.makedirs(os.path.join(root, ESP_MOUNT.lstrip("/")), exist_ok=True)
-        self._mount(esp_device, os.path.join(root, ESP_MOUNT.lstrip("/")), "vfat")
 
         progress(18, f"Estrazione di {squashfs} dalla ISO…")
         squashfs_file = os.path.join(self._workdir, "filesystem.squashfs")
@@ -646,6 +644,11 @@ class LinuxOfflineBackend:
 
         progress(20, "Estrazione del sistema sulla chiavetta…")
         self._expand_squashfs(squashfs_file, root, progress)
+
+        # Mount the ESP only after extraction: unsquashfs must not try to
+        # write a possible /boot/efi entry, or apply permissions, onto vfat.
+        os.makedirs(os.path.join(root, ESP_MOUNT.lstrip("/")), exist_ok=True)
+        self._mount(esp_device, os.path.join(root, ESP_MOUNT.lstrip("/")), "vfat")
 
         progress(72, "Configurazione del sistema…")
         self._configure(root, root_device, esp_device, request.user, progress)

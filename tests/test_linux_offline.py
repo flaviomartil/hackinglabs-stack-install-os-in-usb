@@ -311,10 +311,10 @@ def test_chroot_mounts_bind_the_pseudo_filesystems():
     mounts = chroot_mounts(ROOT)
     targets = [target for _, target, _, _ in mounts]
     assert targets == [
-        f"{ROOT}/dev",
-        f"{ROOT}/dev/pts",
-        f"{ROOT}/proc",
-        f"{ROOT}/sys",
+        os.path.join(ROOT, "dev"),
+        os.path.join(ROOT, "dev/pts"),
+        os.path.join(ROOT, "proc"),
+        os.path.join(ROOT, "sys"),
     ]
     assert mounts[0][3] == "bind"
     assert mounts[2][2] == "proc"
@@ -553,20 +553,24 @@ def test_run_partitions_formats_and_mounts_the_drive(orchestration):
     assert any("mklabel gpt" in line for line in argv)
     assert any("mkfs.vfat" in line for line in argv)
     assert any("mkfs.ext4" in line for line in argv)
-    assert f"mount /dev/sdz2 {orchestration['work']}/root" in argv
-    assert f"mount /dev/sdz1 {orchestration['work']}/root/boot/efi" in argv
+    root = os.path.join(str(orchestration["work"]), "root")
+    esp_mount = os.path.join(root, "boot/efi")
+    assert f"mount /dev/sdz2 {root}" in argv
+    assert f"mount /dev/sdz1 {esp_mount}" in argv
 
 
 def test_run_extracts_the_detected_squashfs(orchestration):
     run_collecting(orchestration)
-    assert orchestration["expanded"] == [f"{orchestration['work']}/filesystem.squashfs"]
+    assert orchestration["expanded"] == [
+        os.path.join(str(orchestration["work"]), "filesystem.squashfs")
+    ]
 
 
 def test_run_configures_the_system_and_the_bootloader(orchestration):
     run_collecting(orchestration)
     argv = [command for command, _ in orchestration["commands"]]
-    assert ("chroot", f"{orchestration['work']}/root", "useradd", "-m", "-s", "/bin/bash",
-            "-c", "Mario Rossi", "mario") in argv
+    assert ("chroot", os.path.join(str(orchestration["work"]), "root"), "useradd", "-m",
+            "-s", "/bin/bash", "-c", "Mario Rossi", "mario") in argv
     grub = next(command for command in argv if "grub-install" in command)
     assert "--removable" in grub
     assert "--target=x86_64-efi" in grub
@@ -578,7 +582,10 @@ def test_run_configures_the_system_and_the_bootloader(orchestration):
 
 def test_run_writes_an_fstab_with_uuids(orchestration):
     run_collecting(orchestration)
-    fstab = orchestration["written"][f"{orchestration['work']}/root/etc/fstab"]
+    fstab_path = os.path.join(
+        os.path.join(str(orchestration["work"]), "root"), "etc/fstab"
+    )
+    fstab = orchestration["written"][fstab_path]
     assert "UUID=ROOT-UUID  /" in fstab
     assert "UUID=ESP-UUID  /boot/efi" in fstab
     assert "/dev/sdz" not in fstab
@@ -593,13 +600,13 @@ def test_run_reports_monotonic_progress_ending_at_100(orchestration):
 
 def test_run_unmounts_everything_in_reverse_order(orchestration):
     run_collecting(orchestration)
-    root = f"{orchestration['work']}/root"
+    root = os.path.join(str(orchestration["work"]), "root")
     assert orchestration["unmounted"] == [
-        f"{root}/sys",
-        f"{root}/proc",
-        f"{root}/dev/pts",
-        f"{root}/dev",
-        f"{root}/boot/efi",
+        os.path.join(root, "sys"),
+        os.path.join(root, "proc"),
+        os.path.join(root, "dev/pts"),
+        os.path.join(root, "dev"),
+        os.path.join(root, "boot/efi"),
         root,
     ]
     assert not orchestration["work"].exists()
@@ -903,7 +910,10 @@ def test_live_cleanup_keeps_target_user_even_if_named_ubuntu():
 
 def test_run_resets_machine_id_and_syncs_before_restore(orchestration):
     run_collecting(orchestration)
-    assert orchestration["written"][f"{orchestration['work']}/root/etc/machine-id"] == ""
+    machine_id_path = os.path.join(
+        os.path.join(str(orchestration["work"]), "root"), "etc/machine-id"
+    )
+    assert orchestration["written"][machine_id_path] == ""
     assert len(orchestration["synced"]) >= 2
 
 
